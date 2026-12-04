@@ -1,0 +1,49 @@
+name: Coin Alarm
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Telegram'a test mesajı gönder"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coin-alarm
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Önceki durumu yükle
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: coin-alarm-state-${{ github.run_id }}
+          restore-keys: coin-alarm-state-
+
+      - name: Coinleri kontrol et
+        run: python3 coin_alarm.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          THRESHOLD_PCT: "10"
+          WINDOW_MIN: "15"
+          COOLDOWN_MIN: "60"
+          TEST_MODE: ${{ inputs.test }}
+
+      - name: Durumu kaydet
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: coin-alarm-state-${{ github.run_id }}
