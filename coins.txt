@@ -1,0 +1,9 @@
+# Takip edilecek coinler (her satıra bir tane, USDT paritesi kullanılır)
+# Satırı silmek ya da başına # koymak o coini takipten çıkarır.
+EVAA
+AKE
+STRK
+RITUAL
+ARIA
+ELIZAOS
+ALGO
