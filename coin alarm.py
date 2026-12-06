@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""
+Coin Alarm
+coins.txt içindeki coinlerin son WINDOW_MIN dakikadaki değişimine bakar,
+THRESHOLD_PCT yüzdesinden fazla yükselenleri Telegram'a bildirir.
+
+- Her coin, 24 saatlik hacmi en yüksek olan borsadan takip edilir
+  (Binance, OKX, Bybit, Bitget, Gate, MEXC, KuCoin; USDT paritesi).
+  coins.txt'de "RAVE@BITGET" yazarak borsa elle de seçilebilir.
+- Son WINDOW_MIN dakikadaki işlem hacmi MIN_VOL_USDT altındaysa alarm
+  gönderilmez (az işlem gören piyasalardaki sahte sıçramaları eler).
+- Alarm gelen coin için 15 dakikalık mumlardan hacim, RSI, trend ve ATR
+  hesaplanır; kural bazlı AL / BEKLE / SAT sinyali ve fiyat seviyeleri eklenir.
+
+Ek paket gerektirmez, sadece Python standart kütüphanesi.
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+THRESHOLD = float(os.environ.get("THRESHOLD_PCT", "10"))
+WINDOW = int(os.environ.get("WINDOW_MIN", "15"))
+COOLDOWN = int(os.environ.get("COOLDOWN_MIN", "60"))
+MIN_VOL = float(os.environ.get("MIN_VOL_USDT", "10000"))
+QUOTE = os.environ.get("QUOTE", "USDT").upper()
+TEST_MODE = os.environ.get("TEST_MODE", "").strip().lower() == "true"
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+STATE_FILE = "state.json"
+COINS_FILE = "coins.txt"
+LIMIT = WINDOW + 5          # birkaç fazladan 1 dakikalık mum
+REPICK_HOURS = 12           # borsa seçimi bu kadar saatte bir yenilenir
+WORKERS = 8
+
+# ---- Sinyal kuralları (istersen buradan değiştir) ----
+AN_INTERVAL = 15       # analiz mum süresi (dk)
+AN_CANDLES = 100       # analizde kullanılan mum sayısı (15 dk x 100 = 25 saat)
+VOL_STRONG = 3.0       # son 15 dk hacmi normalin en az bu katıysa "güçlü hacim"
+VOL_WEAK = 1.5         # bunun altı "zayıf hacim"
+RSI_MIN = 55           # AL için RSI alt sınır
+RSI_MAX = 85           # AL için RSI üst sınır
+RSI_OVERBOUGHT = 90    # bunun üstü aşırı alım -> SAT
+STOP_ATR = 1.5         # stop mesafesi = ATR x bu
+T1_R, T2_R = 1.5, 3.0  # hedefler: risk mesafesinin katı
+
+
+# ---------------------------------------------------------------- yardımcılar
+def http_json(url, data=None):
+    req = urllib.request.Request(
+        url, data=data, headers={"User-Agent": "Mozilla/5.0 (coin-alarm)"}
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def fmt_price(p):
+    return f"{p:.6g}"
+
+
+def fmt_usd(v):
+    if v >= 1e6:
+        return f"${v / 1e6:.1f}M"
+    if v >= 1e3:
+        return f"${v / 1e3:.0f}K"
+    return f"${v:.0f}"
+
+
+# ------------------------------------------------------------- borsa kaynakları
+# Mum fonksiyonları [(zaman_ms, açılış, yüksek, düşük, kapanış, hacim_USDT), ...]
+# Hacim fonksiyonları 24 saatlik USDT hacmini döndürür.
+def binance_c(c, iv, n):
+    d = http_json("https://data-api.binance.vision/api/v3/klines"
+                  f"?symbol={c}{QUOTE}&interval={iv}m&limit={n}")
+    return [(int(k[0]), *map(float, k[1:5]), float(k[7])) for k in d]
+
+
+def binance_v(c):
+    d = http_json(f"https://data-api.binance.vision/api/v3/ticker/24hr?symbol={c}{QUOTE}")
+    return float(d["quoteVolume"])
+
+
+def okx_c(c, iv, n):
+    d = http_json("https://www.okx.com/api/v5/market/candles"
+                  f"?instId={c}-{QUOTE}&bar={iv}m&limit={min(n, 300)}")
+    if d.get("code") != "0":
+        raise ValueError(d.get("msg"))
+    return [(int(k[0]), *map(float, k[1:5]), float(k[7])) for k in d["data"]]
+
+
+def okx_v(c):
+    d = http_json(f"https://www.okx.com/api/v5/market/ticker?instId={c}-{QUOTE}")
+    if d.get("code") != "0" or not d.get("data"):
+        raise ValueError(d.get("msg"))
+    return float(d["data"][0]["volCcy24h"])
+
+
+def bybit_c(c, iv, n):
+    d = http_json("https://api.bybit.com/v5/market/kline"
+                  f"?category=spot&symbol={c}{QUOTE}&interval={iv}&limit={n}")
+    if d.get("retCode") != 0:
+        raise ValueError(d.get("retMsg"))
+    return [(int(k[0]), *map(float, k[1:5]), float(k[6])) for k in d["result"]["list"]]
+
+
+def bybit_v(c):
+    d = http_json(f"https://api.bybit.com/v5/market/tickers?category=spot&symbol={c}{QUOTE}")
+    if d.get("retCode") != 0 or not d["result"]["list"]:
+        raise ValueError(d.get("retMsg"))
+    return float(d["result"]["list"][0]["turnover24h"])
+
+
+def bitget_c(c, iv, n):
+    d = http_json("https://api.bitget.com/api/v2/spot/market/candles"
+                  f"?symbol={c}{QUOTE}&granularity={iv}min&limit={n}")
+    if d.get("code") != "00000":
+        raise ValueError(d.get("msg"))
+    return [(int(k[0]), *map(float, k[1:5]), float(k[7])) for k in d["data"]]
+
+
+def bitget_v(c):
+    d = http_json(f"https://api.bitget.com/api/v2/spot/market/tickers?symbol={c}{QUOTE}")
+    if d.get("code") != "00000" or not d.get("data"):
+        raise ValueError(d.get("msg"))
+    t = d["data"][0]
+    return float(t.get("usdtVolume") or t.get("quoteVolume") or 0)
+
+
+def gate_c(c, iv, n):
+    d = http_json("https://api.gateio.ws/api/v4/spot/candlesticks"
+                  f"?currency_pair={c}_{QUOTE}&interval={iv}m&limit={n}")
+    # [zaman_sn, hacim(USDT), kapanış, yüksek, düşük, açılış, ...]
+    return [(int(k[0]) * 1000, float(k[5]), float(k[3]), float(k[4]), float(k[2]), float(k[1]))
+            for k in d]
+
+
+def gate_v(c):
+    d = http_json(f"https://api.gateio.ws/api/v4/spot/tickers?currency_pair={c}_{QUOTE}")
+    return float(d[0]["quote_volume"])
+
+
+def mexc_c(c, iv, n):
+    d = http_json("https://api.mexc.com/api/v3/klines"
+                  f"?symbol={c}{QUOTE}&interval={iv}m&limit={n}")
+    return [(int(k[0]), *map(float, k[1:5]), float(k[7])) for k in d]
+
+
+def mexc_v(c):
+    d = http_json(f"https://api.mexc.com/api/v3/ticker/24hr?symbol={c}{QUOTE}")
+    return float(d["quoteVolume"])
+
+
+def kucoin_c(c, iv, n):
+    start = int(time.time()) - n * iv * 60
+    d = http_json("https://api.kucoin.com/api/v1/market/candles"
+                  f"?type={iv}min&symbol={c}-{QUOTE}&startAt={start}")
+    if d.get("code") != "200000":
+        raise ValueError(d.get("msg"))
+    # [zaman_sn, açılış, kapanış, yüksek, düşük, hacim, hacim_USDT]
+    return [(int(k[0]) * 1000, float(k[1]), float(k[3]), float(k[4]), float(k[2]), float(k[6]))
+            for k in d["data"]]
+
+
+def kucoin_v(c):
+    d = http_json(f"https://api.kucoin.com/api/v1/market/stats?symbol={c}-{QUOTE}")
+    if d.get("code") != "200000":
+        raise ValueError(d.get("msg"))
+    return float(d["data"]["volValue"] or 0)
+
+
+SOURCES = {
+    "Binance": (binance_c, binance_v),
+    "OKX": (okx_c, okx_v),
+    "Bybit": (bybit_c, bybit_v),
+    "Bitget": (bitget_c, bitget_v),
+    "Gate": (gate_c, gate_v),
+    "MEXC": (mexc_c, mexc_v),
+    "KuCoin": (kucoin_c, kucoin_v),
+}
+SOURCE_BY_UPPER = {n.upper(): n for n in SOURCES}
+
+
+def candles(ex, coin, iv, n):
+    rows = SOURCES[ex][0](coin, iv, n)
+    return sorted(r for r in rows if r[1] > 0 and r[4] > 0)
+
+
+def vol24(ex, coin):
+    try:
+        return SOURCES[ex][1](coin)
+    except Exception:
+        return 0.0
+
+
+def pick_exchange(coin):
+    """24 saatlik USDT hacmi en yüksek borsayı bulur."""
+    vols = {ex: vol24(ex, coin) for ex in SOURCES}
+    ex = max(vols, key=vols.get)
+    return (ex, vols[ex]) if vols[ex] > 0 else (None, 0.0)
+
+
+# ------------------------------------------------------------------ tek coin
+def check_coin(item, cache):
+    """item = (coin, zorunlu_borsa|None). Sonuç sözlüğü döndürür."""
+    coin, forced = item
+    now = time.time()
+    c = cache.get(coin)
+    if forced:
+        ex, v24 = forced, vol24(forced, coin)
+    elif isinstance(c, dict) and now - c.get("ts", 0) < REPICK_HOURS * 3600:
+        ex, v24 = c["ex"], c.get("vol24", 0.0)
+    else:
+        ex, v24 = pick_exchange(coin)
+    if not ex:
+        return {"coin": coin, "missing": True}
+
+    rows = None
+    try:
+        rows = candles(ex, coin, 1, LIMIT)
+    except Exception as e:
+        print(f"  {coin} @ {ex}: {type(e).__name__} {e}")
+    if (not rows or rows[-1][0] < now * 1000 - 30 * 60_000) and not forced:
+        ex, v24 = pick_exchange(coin)          # borsa değişmiş olabilir
+        rows = candles(ex, coin, 1, LIMIT) if ex else None
+    if not rows or len(rows) < 2:
+        return {"coin": coin, "missing": True}
+
+    last_ts, price = rows[-1][0], rows[-1][4]
+    target = last_ts - WINDOW * 60_000
+    before = [r for r in rows if r[0] <= target]
+    ref = before[-1][4] if before else rows[0][1]
+    pct = (price - ref) / ref * 100
+    vol_win = sum(r[5] for r in rows if r[0] > target)
+    return {"coin": coin, "ex": ex, "vol24": v24, "pct": pct, "ref": ref,
+            "price": price, "vol_win": vol_win, "missing": False}
+
+
+# ------------------------------------------------------------------ göstergeler
+def ema(vals, n):
+    k = 2 / (n + 1)
+    e = vals[0]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
+def rsi(closes, n=14):
+    gains, losses = [], []
+    for a, b in zip(closes, closes[1:]):
+        d = b - a
+        gains.append(max(d, 0))
+        losses.append(max(-d, 0))
+    if len(gains) < n:
+        return None
+    ag = sum(gains[:n]) / n
+    al = sum(losses[:n]) / n
+    for g, l in zip(gains[n:], losses[n:]):
+        ag = (ag * (n - 1) + g) / n
+        al = (al * (n - 1) + l) / n
+    if al == 0:
+        return 100.0
+    return 100 - 100 / (1 + ag / al)
+
+
+def atr(rows, n=14):
+    trs = []
+    for prev, cur in zip(rows, rows[1:]):
+        h, l, pc = cur[2], cur[3], prev[4]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    if len(trs) < n:
+        return None
+    a = sum(trs[:n]) / n
+    for t in trs[n:]:
+        a = (a * (n - 1) + t) / n
+    return a
+
+
+def analyze(rows, vol_win):
+    """Analiz mumlarından sinyal ve seviyeler.
+    vol_win: son WINDOW dakikanın (1 dk mumlardan) gerçek hacmi."""
+    if len(rows) < 60:
+        return None
+    closes = [r[4] for r in rows]
+    price = closes[-1]
+    done = rows[:-2]                            # tamamlanmış, pencereden önceki mumlar
+    avg_vol = sum(r[5] for r in done[-48:]) / len(done[-48:])
+    vol_ratio = (vol_win * AN_INTERVAL / WINDOW) / avg_vol if avg_vol > 0 else 0
+    prior_high = max(r[2] for r in done[-4 * 60 // AN_INTERVAL:])  # önceki 4 saatin tepesi
+    e20, e50 = ema(closes, 20), ema(closes, 50)
+    r = rsi(closes)
+    a = atr(rows)
+    if r is None or not a:
+        return None
+
+    checks = [
+        ("hacim güçlü", vol_ratio >= VOL_STRONG),
+        ("trend yukarı", price > e20 > e50),
+        ("RSI sağlıklı", RSI_MIN <= r <= RSI_MAX),
+        ("direnç kırıldı", price > prior_high),
+    ]
+    score = sum(ok for _, ok in checks)
+
+    if r >= RSI_OVERBOUGHT or vol_ratio < VOL_WEAK:
+        signal = "SAT"
+        why = "aşırı alım" if r >= RSI_OVERBOUGHT else "hacim zayıf"
+        levels = {
+            "Kâr al": price,
+            "Tekrar alım bölgesi": e20,
+            "Stop (alım yapılırsa)": e20 - STOP_ATR * a,
+        }
+    elif score >= 3:
+        signal, why = "AL", ", ".join(n for n, ok in checks if ok)
+        stop = price - STOP_ATR * a
+        risk = price - stop
+        levels = {
+            "Giriş": price,
+            "Stop": stop,
+            "Hedef 1": price + T1_R * risk,
+            "Hedef 2": price + T2_R * risk,
+        }
+    else:
+        signal = "BEKLE"
+        why = "eksik: " + ", ".join(n for n, ok in checks if not ok)
+        stop = e20 - STOP_ATR * a
+        levels = {
+            "Geri çekilmede alım": e20,
+            "Stop": stop,
+            "Hedef": e20 + T2_R * (e20 - stop),
+        }
+    levels = {k_: v for k_, v in levels.items() if v > 0}
+    return {
+        "signal": signal, "why": why, "score": score,
+        "vol_ratio": vol_ratio, "rsi": r,
+        "trend": "↑" if price > e20 > e50 else ("↓" if price < e20 < e50 else "→"),
+        "levels": levels,
+    }
+
+
+def analyze_coin(res):
+    try:
+        rows = candles(res["ex"], res["coin"], AN_INTERVAL, AN_CANDLES)
+        if rows:  # son mumu anlık fiyata eşitle
+            t, o, h, l, _, v = rows[-1]
+            p = res["price"]
+            rows[-1] = (t, o, max(h, p), min(l, p), p, v)
+        return analyze(rows, res["vol_win"])
+    except Exception as e:
+        print(f"  {res['coin']} analiz hatası: {type(e).__name__} {e}")
+        return None
+
+
+SIGNAL_ICON = {"AL": "🟢", "BEKLE": "🟡", "SAT": "🔴"}
+
+
+def alert_text(res, an):
+    lines = [f"🚀 {res['coin']}  {res['pct']:+.1f}% ({WINDOW} dk) · {res['ex']}",
+             f"Fiyat: {fmt_price(res['ref'])} → {fmt_price(res['price'])}",
+             f"İşlem hacmi: son {WINDOW} dk {fmt_usd(res['vol_win'])} · 24s {fmt_usd(res['vol24'])}"]
+    if an:
+        lines.append(
+            f"Hacim: {an['vol_ratio']:.1f}x · RSI: {an['rsi']:.0f} · Trend: {an['trend']}"
+        )
+        lines.append(f"{SIGNAL_ICON[an['signal']]} {an['signal']} ({an['score']}/4 · {an['why']})")
+        lines.append(" · ".join(f"{k}: {fmt_price(v)}" for k, v in an["levels"].items()))
+    else:
+        lines.append("Analiz için yeterli veri yok")
+    return "\n".join(lines)
+
+
+# -------------------------------------------------------------------- telegram
+def send_telegram(text):
+    if not TOKEN or not CHAT_ID:
+        print("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID tanımlı değil. Mesaj:\n" + text)
+        return False
+    # Telegram 4096 karakter sınırı: gerekirse parçala
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > 3800:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    chunks.append(cur)
+    ok = True
+    for chunk in chunks:
+        data = urllib.parse.urlencode(
+            {"chat_id": CHAT_ID, "text": chunk.strip(), "disable_web_page_preview": "true"}
+        ).encode()
+        try:
+            http_json(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data)
+        except urllib.error.HTTPError as e:
+            print("Telegram hatası:", e.code, e.read().decode(errors="ignore"))
+            ok = False
+        except Exception as e:
+            print("Telegram hatası:", e)
+            ok = False
+    return ok
+
+
+# ---------------------------------------------------------------------- durum
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            s = json.load(f)
+    except Exception:
+        s = {}
+    s.setdefault("alerts", {})
+    s.setdefault("exchange", {})
+    return s
+
+
+def save_state(s):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(s, f)
+
+
+def load_coins():
+    """'RAVE' ya da 'RAVE@BITGET' biçimini okur -> [(coin, borsa|None)]"""
+    items = {}
+    with open(COINS_FILE, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#")[0].replace(",", " ")
+            for w in line.split():
+                w = w.strip().upper()
+                if not w:
+                    continue
+                coin, _, ex = w.partition("@")
+                forced = SOURCE_BY_UPPER.get(ex) if ex else None
+                if ex and not forced:
+                    print(f"  {w}: bilinmeyen borsa, otomatik seçilecek")
+                items.setdefault(coin, forced)
+    return list(items.items())
+
+
+# ----------------------------------------------------------------------- ana
+def main():
+    items = load_coins()
+    state = load_state()
+    cache = state["exchange"]
+    now = time.time()
+
+    print(f"{len(items)} coin kontrol ediliyor (eşik %{THRESHOLD:g}, {WINDOW} dk, "
+          f"min hacim {fmt_usd(MIN_VOL)})")
+    with ThreadPoolExecutor(WORKERS) as pool:
+        results = list(pool.map(lambda it: safe_check(it, cache), items))
+
+    found, missing, alerts = [], [], []
+    for res in results:
+        coin = res["coin"]
+        if res["missing"]:
+            missing.append(coin)
+            continue
+        found.append(res)
+        old = cache.get(coin)
+        if not (isinstance(old, dict) and old.get("ex") == res["ex"]):
+            cache[coin] = {"ex": res["ex"], "vol24": res["vol24"], "ts": now}
+        print(f"  {coin:<10} {res['pct']:+7.2f}%  {fmt_price(res['ref'])} -> "
+              f"{fmt_price(res['price'])}  ({res['ex']}, {WINDOW}dk {fmt_usd(res['vol_win'])}, "
+              f"24s {fmt_usd(res['vol24'])})")
+
+        if res["pct"] >= THRESHOLD:
+            if res["vol_win"] < MIN_VOL:
+                print(f"    hacim düşük ({fmt_usd(res['vol_win'])}), alarm verilmedi")
+                continue
+            if now - state["alerts"].get(coin, 0) >= COOLDOWN * 60:
+                alerts.append(res)
+                state["alerts"][coin] = now
+            else:
+                print("    bekleme süresinde, tekrar bildirilmedi")
+
+    ok = True
+    if alerts:
+        alerts.sort(key=lambda r: -r["pct"])
+        blocks = [alert_text(r, analyze_coin(r)) for r in alerts]
+        blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
+        ok = send_telegram("\n\n".join(blocks))
+
+    if TEST_MODE:
+        lines = [
+            "✅ Coin alarm çalışıyor",
+            f"Eşik: %{THRESHOLD:g} / {WINDOW} dk · min hacim {fmt_usd(MIN_VOL)} · "
+            f"tekrar bildirim arası {COOLDOWN} dk",
+            "",
+        ]
+        for r in sorted(found, key=lambda r: r["coin"]):
+            warn = " ⚠️" if r["vol24"] < MIN_VOL * 20 else ""
+            lines.append(f"{r['coin']}: {r['pct']:+.2f}% · {fmt_price(r['price'])} "
+                         f"({r['ex']}, 24s {fmt_usd(r['vol24'])}){warn}")
+        for coin in missing:
+            lines.append(f"{coin}: hiçbir borsada bulunamadı ❌")
+        lines.append("")
+        lines.append("⚠️ = günlük hacmi düşük, alarmı nadiren geçer")
+        ok = send_telegram("\n".join(lines)) and ok
+
+        if found:
+            top = max(found, key=lambda r: r["pct"])
+            sample = alert_text(top, analyze_coin(top))
+            ok = send_telegram("🧪 Örnek analiz (eşik aranmadan)\n\n" + sample) and ok
+
+    save_state(state)
+
+    if missing:
+        print("Bulunamayan coinler:", ", ".join(missing))
+    if not TOKEN or not CHAT_ID:
+        print("HATA: Telegram secret'ları eksik.")
+        sys.exit(1)
+    if not ok:
+        sys.exit(1)
+
+
+def safe_check(item, cache):
+    try:
+        return check_coin(item, cache)
+    except Exception as e:
+        print(f"  {item[0]}: {type(e).__name__} {e}")
+        return {"coin": item[0], "missing": True}
+
+
+if __name__ == "__main__":
+    main()
