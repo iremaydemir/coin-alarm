@@ -11,6 +11,11 @@ THRESHOLD_PCT yüzdesinden fazla yükselenleri Telegram'a bildirir.
   gönderilmez (az işlem gören piyasalardaki sahte sıçramaları eler).
 - Alarm gelen coin için 15 dakikalık mumlardan hacim, RSI, trend ve ATR
   hesaplanır; kural bazlı AL / BEKLE / SAT sinyali ve fiyat seviyeleri eklenir.
+- Teknik AL taraması: %10 yükselmemiş olsa bile 4 kontrolün dördünü de geçen
+  (güçlü hacim, yukarı trend, sağlıklı RSI, direnç kırılımı) coinler ayrıca
+  bildirilir. Aynı coin için BUY_COOLDOWN_MIN dakikada bir.
+- Düşüş alarmı: WINDOW_MIN dakikada THRESHOLD_PCT'den fazla düşenler için
+  tepki yükselişi analizi (aşırı satım, satış hacmi, dipten dönüş, 24s dip).
 
 Ek paket gerektirmez, sadece Python standart kütüphanesi.
 """
@@ -27,6 +32,9 @@ THRESHOLD = float(os.environ.get("THRESHOLD_PCT", "10"))
 WINDOW = int(os.environ.get("WINDOW_MIN", "15"))
 COOLDOWN = int(os.environ.get("COOLDOWN_MIN", "60"))
 MIN_VOL = float(os.environ.get("MIN_VOL_USDT", "10000"))
+BUY_SCAN = os.environ.get("BUY_SCAN", "true").strip().lower() != "false"
+DROP_SCAN = os.environ.get("DROP_SCAN", "true").strip().lower() != "false"
+BUY_COOLDOWN = int(os.environ.get("BUY_COOLDOWN_MIN", "240"))
 QUOTE = os.environ.get("QUOTE", "USDT").upper()
 TEST_MODE = os.environ.get("TEST_MODE", "").strip().lower() == "true"
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -48,6 +56,8 @@ RSI_MAX = 85           # AL için RSI üst sınır
 RSI_OVERBOUGHT = 90    # bunun üstü aşırı alım -> SAT
 STOP_ATR = 1.5         # stop mesafesi = ATR x bu
 T1_R, T2_R = 1.5, 3.0  # hedefler: risk mesafesinin katı
+DROP_RSI = 30          # düşüşte "aşırı satım" sınırı
+DROP_BOUNCE = 2.0      # dipten en az bu kadar % dönmüşse "toparlanma başladı"
 
 
 # ---------------------------------------------------------------- yardımcılar
@@ -61,6 +71,42 @@ def http_json(url, data=None):
 
 def fmt_price(p):
     return f"{p:.6g}"
+
+
+TRY_RATE = None  # 1 USDT kaç TL; main() içinde doldurulur
+
+
+def fmt_try(v):
+    """Türk biçimi: ₺1.234 / ₺21,37 / ₺0,01073"""
+    if v >= 1000:
+        s_ = f"{v:,.0f}".replace(",", ".")
+    elif v >= 1:
+        s_ = f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    else:
+        s_ = f"{v:.4g}".replace(".", ",")
+    return "₺" + s_
+
+
+def px(v):
+    """Fiyatı USD ve (varsa) TL olarak yazar."""
+    if TRY_RATE:
+        return f"${fmt_price(v)} ({fmt_try(v * TRY_RATE)})"
+    return fmt_price(v)
+
+
+def get_try_rate():
+    for url, key in [
+        ("https://data-api.binance.vision/api/v3/ticker/price?symbol=USDTTRY", "price"),
+        ("https://open.er-api.com/v6/latest/USD", "TRY"),
+    ]:
+        try:
+            d = http_json(url)
+            v = float(d["rates"]["TRY"] if key == "TRY" else d[key])
+            if v > 0:
+                return v
+        except Exception as e:
+            print("TL kuru alınamadı:", url, e)
+    return None
 
 
 def fmt_usd(v):
@@ -235,9 +281,11 @@ def check_coin(item, cache):
     before = [r for r in rows if r[0] <= target]
     ref = before[-1][4] if before else rows[0][1]
     pct = (price - ref) / ref * 100
-    vol_win = sum(r[5] for r in rows if r[0] > target)
+    win = [r for r in rows if r[0] > target] or rows[-1:]
+    vol_win = sum(r[5] for r in win)
+    low_win = min(min(r[3] for r in win), price)
     return {"coin": coin, "ex": ex, "vol24": v24, "pct": pct, "ref": ref,
-            "price": price, "vol_win": vol_win, "missing": False}
+            "price": price, "vol_win": vol_win, "low_win": low_win, "missing": False}
 
 
 # ------------------------------------------------------------------ göstergeler
@@ -341,32 +389,85 @@ def analyze(rows, vol_win):
     }
 
 
-def analyze_coin(res):
+def analyze_drop(rows, res):
+    """Sert düşüş sonrası tepki yükselişi ihtimali."""
+    if len(rows) < 60:
+        return None
+    closes = [r[4] for r in rows]
+    price, ref, low = closes[-1], res["ref"], res["low_win"]
+    done = rows[:-2]
+    avg_vol = sum(r[5] for r in done[-48:]) / len(done[-48:])
+    vol_ratio = (res["vol_win"] * AN_INTERVAL / WINDOW) / avg_vol if avg_vol > 0 else 0
+    low24 = min(r[3] for r in done[-24 * 60 // AN_INTERVAL:])   # düşüşten önceki 24s dip
+    e20, e50 = ema(closes, 20), ema(closes, 50)
+    r = rsi(closes)
+    a = atr(rows)
+    if r is None or not a:
+        return None
+    bounce = (price - low) / low * 100 if low > 0 else 0
+
+    checks = [
+        ("aşırı satım", r <= DROP_RSI),
+        ("satış hacmi yüksek", vol_ratio >= VOL_STRONG),
+        (f"dipten %{bounce:.1f} döndü", bounce >= DROP_BOUNCE),
+        ("24s dip korundu", low >= low24),
+    ]
+    score = sum(ok for _, ok in checks)
+    stop = low - 0.5 * a
+    half = price + (ref - price) * 0.5          # düşüşün yarısını geri alma
+    if score >= 3:
+        signal, why = "TEPKİ AL", ", ".join(n for n, ok in checks if ok)
+        levels = {"Giriş": price, "Stop": stop,
+                  "Hedef 1 (yarı dönüş)": half, "Hedef 2 (tam dönüş)": ref}
+    elif score == 2:
+        signal = "BEKLE"
+        why = "eksik: " + ", ".join(n for n, ok in checks if not ok)
+        confirm = max(price, low * (1 + DROP_BOUNCE / 100)) + 0.5 * a
+        levels = {"Onay (üstüne çıkarsa al)": confirm, "Stop": stop,
+                  "Hedef": half}
+    else:
+        signal = "UZAK DUR"
+        why = "düşüş devam edebilir; eksik: " + ", ".join(n for n, ok in checks if not ok)
+        levels = {"Dip (15 dk)": low}
+        if low24 < low:
+            levels["Sonraki destek (24s dip)"] = low24
+    levels = {k_: v for k_, v in levels.items() if v > 0}
+    return {
+        "signal": signal, "why": why, "score": score,
+        "vol_ratio": vol_ratio, "rsi": r,
+        "trend": "↑" if price > e20 > e50 else ("↓" if price < e20 < e50 else "→"),
+        "levels": levels,
+    }
+
+
+def analyze_coin(res, mode="up"):
     try:
         rows = candles(res["ex"], res["coin"], AN_INTERVAL, AN_CANDLES)
         if rows:  # son mumu anlık fiyata eşitle
             t, o, h, l, _, v = rows[-1]
             p = res["price"]
             rows[-1] = (t, o, max(h, p), min(l, p), p, v)
+        if mode == "down":
+            return analyze_drop(rows, res)
         return analyze(rows, res["vol_win"])
     except Exception as e:
         print(f"  {res['coin']} analiz hatası: {type(e).__name__} {e}")
         return None
 
 
-SIGNAL_ICON = {"AL": "🟢", "BEKLE": "🟡", "SAT": "🔴"}
+SIGNAL_ICON = {"AL": "🟢", "BEKLE": "🟡", "SAT": "🔴", "TEPKİ AL": "🟢", "UZAK DUR": "🔴"}
 
 
-def alert_text(res, an):
-    lines = [f"🚀 {res['coin']}  {res['pct']:+.1f}% ({WINDOW} dk) · {res['ex']}",
-             f"Fiyat: {fmt_price(res['ref'])} → {fmt_price(res['price'])}",
+def alert_text(res, an, head="🚀"):
+    lines = [f"{head} {res['coin']}  {res['pct']:+.1f}% ({WINDOW} dk) · {res['ex']}",
+             f"Fiyat: {px(res['ref'])} → {px(res['price'])}",
              f"İşlem hacmi: son {WINDOW} dk {fmt_usd(res['vol_win'])} · 24s {fmt_usd(res['vol24'])}"]
     if an:
         lines.append(
             f"Hacim: {an['vol_ratio']:.1f}x · RSI: {an['rsi']:.0f} · Trend: {an['trend']}"
         )
         lines.append(f"{SIGNAL_ICON[an['signal']]} {an['signal']} ({an['score']}/4 · {an['why']})")
-        lines.append(" · ".join(f"{k}: {fmt_price(v)}" for k, v in an["levels"].items()))
+        lines += [f"{k}: {px(v)}" for k, v in an["levels"].items()]
     else:
         lines.append("Analiz için yeterli veri yok")
     return "\n".join(lines)
@@ -448,7 +549,8 @@ def main():
     with ThreadPoolExecutor(WORKERS) as pool:
         results = list(pool.map(lambda it: safe_check(it, cache), items))
 
-    found, missing, alerts = [], [], []
+    found, missing, alerts, drops = [], [], [], []
+    state.setdefault("drop_alerts", {})
     for res in results:
         coin = res["coin"]
         if res["missing"]:
@@ -472,23 +574,68 @@ def main():
             else:
                 print("    bekleme süresinde, tekrar bildirilmedi")
 
+        if DROP_SCAN and res["pct"] <= -THRESHOLD:
+            if res["vol_win"] < MIN_VOL:
+                print(f"    hacim düşük ({fmt_usd(res['vol_win'])}), düşüş alarmı verilmedi")
+            elif now - state["drop_alerts"].get(coin, 0) >= COOLDOWN * 60:
+                drops.append(res)
+                state["drop_alerts"][coin] = now
+            else:
+                print("    düşüş: bekleme süresinde")
+
+    # ---- Teknik AL taraması
+    buys = []
+    if BUY_SCAN:
+        state.setdefault("buy_alerts", {})
+        pumped = {r["coin"] for r in alerts}
+        cand = [r for r in found
+                if r["coin"] not in pumped and r["vol_win"] >= MIN_VOL
+                and now - state["buy_alerts"].get(r["coin"], 0) >= BUY_COOLDOWN * 60]
+        with ThreadPoolExecutor(WORKERS) as pool:
+            ans = list(pool.map(analyze_coin, cand))
+        for r, an in zip(cand, ans):
+            if an and an["signal"] == "AL" and an["score"] == 4:
+                buys.append((r, an))
+                state["buy_alerts"][r["coin"]] = now
+                print(f"  {r['coin']}: teknik AL (4/4)")
+
+    global TRY_RATE
+    if buys or alerts or drops or TEST_MODE:
+        TRY_RATE = get_try_rate()
+
     ok = True
+    if buys:
+        buys.sort(key=lambda x: -x[1]["vol_ratio"])
+        blocks = ["🟢 Teknik AL sinyali (4/4 kontrol geçti)"]
+        blocks += [alert_text(r, an, head="📈") for r, an in buys]
+        blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
+        ok = send_telegram("\n\n".join(blocks)) and ok
+
     if alerts:
         alerts.sort(key=lambda r: -r["pct"])
         blocks = [alert_text(r, analyze_coin(r)) for r in alerts]
         blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
-        ok = send_telegram("\n\n".join(blocks))
+        ok = send_telegram("\n\n".join(blocks)) and ok
+
+    if drops:
+        drops.sort(key=lambda r: r["pct"])
+        blocks = [alert_text(r, analyze_coin(r, "down"), head="📉") for r in drops]
+        blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
+        ok = send_telegram("\n\n".join(blocks)) and ok
 
     if TEST_MODE:
         lines = [
             "✅ Coin alarm çalışıyor",
             f"Eşik: %{THRESHOLD:g} / {WINDOW} dk · min hacim {fmt_usd(MIN_VOL)} · "
             f"tekrar bildirim arası {COOLDOWN} dk",
+            f"Düşüş alarmı: {'açık (%' + format(THRESHOLD, 'g') + '+ düşüş, tepki analizi)' if DROP_SCAN else 'kapalı'}",
+            f"USDT/TL kuru: {TRY_RATE:.2f}" if TRY_RATE else "USDT/TL kuru: alınamadı",
+            f"Teknik AL taraması: {'açık (4/4 kural, aynı coin ' + str(BUY_COOLDOWN // 60) + ' saatte bir)' if BUY_SCAN else 'kapalı'}",
             "",
         ]
         for r in sorted(found, key=lambda r: r["coin"]):
             warn = " ⚠️" if r["vol24"] < MIN_VOL * 20 else ""
-            lines.append(f"{r['coin']}: {r['pct']:+.2f}% · {fmt_price(r['price'])} "
+            lines.append(f"{r['coin']}: {r['pct']:+.2f}% · {px(r['price'])} "
                          f"({r['ex']}, 24s {fmt_usd(r['vol24'])}){warn}")
         for coin in missing:
             lines.append(f"{coin}: hiçbir borsada bulunamadı ❌")
@@ -500,6 +647,10 @@ def main():
             top = max(found, key=lambda r: r["pct"])
             sample = alert_text(top, analyze_coin(top))
             ok = send_telegram("🧪 Örnek analiz (eşik aranmadan)\n\n" + sample) and ok
+            if DROP_SCAN:
+                bot = min(found, key=lambda r: r["pct"])
+                sample = alert_text(bot, analyze_coin(bot, "down"), head="📉")
+                ok = send_telegram("🧪 Örnek düşüş analizi (eşik aranmadan)\n\n" + sample) and ok
 
     save_state(state)
 
