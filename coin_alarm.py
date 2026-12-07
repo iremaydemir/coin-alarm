@@ -491,14 +491,27 @@ def send_telegram(text):
         data = urllib.parse.urlencode(
             {"chat_id": CHAT_ID, "text": chunk.strip(), "disable_web_page_preview": "true"}
         ).encode()
-        try:
-            http_json(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data)
-        except urllib.error.HTTPError as e:
-            print("Telegram hatası:", e.code, e.read().decode(errors="ignore"))
-            ok = False
-        except Exception as e:
-            print("Telegram hatası:", e)
-            ok = False
+        sent = False
+        for attempt in range(1, 5):            # en fazla 4 deneme
+            wait = 3 * attempt
+            try:
+                http_json(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data)
+                sent = True
+                break
+            except urllib.error.HTTPError as e:
+                body = e.read().decode(errors="ignore")
+                print(f"Telegram hatası (deneme {attempt}):", e.code, body)
+                if e.code == 429:
+                    try:
+                        wait = int(json.loads(body)["parameters"]["retry_after"]) + 1
+                    except Exception:
+                        pass
+                elif 400 <= e.code < 500:
+                    break                      # tekrar denemek işe yaramaz
+            except Exception as e:
+                print(f"Telegram hatası (deneme {attempt}):", e)
+            time.sleep(wait)
+        ok = ok and sent
     return ok
 
 
@@ -609,19 +622,28 @@ def main():
         blocks = ["🟢 Teknik AL sinyali (4/4 kontrol geçti)"]
         blocks += [alert_text(r, an, head="📈") for r, an in buys]
         blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
-        ok = send_telegram("\n\n".join(blocks)) and ok
+        if not send_telegram("\n\n".join(blocks)):
+            ok = False
+            for r, _ in buys:                  # gönderilemedi: bir sonraki çalışmada tekrar dene
+                state["buy_alerts"].pop(r["coin"], None)
 
     if alerts:
         alerts.sort(key=lambda r: -r["pct"])
         blocks = [alert_text(r, analyze_coin(r)) for r in alerts]
         blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
-        ok = send_telegram("\n\n".join(blocks)) and ok
+        if not send_telegram("\n\n".join(blocks)):
+            ok = False
+            for r in alerts:
+                state["alerts"].pop(r["coin"], None)
 
     if drops:
         drops.sort(key=lambda r: r["pct"])
         blocks = [alert_text(r, analyze_coin(r, "down"), head="📉") for r in drops]
         blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
-        ok = send_telegram("\n\n".join(blocks)) and ok
+        if not send_telegram("\n\n".join(blocks)):
+            ok = False
+            for r in drops:
+                state["drop_alerts"].pop(r["coin"], None)
 
     if TEST_MODE:
         lines = [
