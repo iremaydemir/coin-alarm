@@ -60,6 +60,10 @@ EXT_MAX = 2.0          # fiyat EMA20'den bu kadar ATR'den fazla uzaksa "aşırı
 WATCH_HOURS = 8        # kırılım sonrası geri çekilme bu kadar saat beklenir
 PULLBACK_RSI = 65      # geri çekilme alımında RSI üst sınır
 DROP_RSI = 30          # düşüşte "aşırı satım" sınırı
+SLOW_DROP = 20.0       # son 3 saatin tepesinden bu kadar % düşen coin dönüş için izlenir
+DROP_WATCH_HOURS = 6   # düşüş sonrası dönüş bu kadar saat beklenir
+REBOUND_MIN = 3.0      # dipten en az bu kadar % yükselince "dönüş" sayılır
+REBOUND_COOLDOWN = 240 # aynı coin için dipten dönüş mesajı arası (dk)
 DROP_BOUNCE = 2.0      # dipten en az bu kadar % dönmüşse "toparlanma başladı"
 
 
@@ -362,6 +366,7 @@ def analyze(rows, vol_win):
     base = max(x[2] for x in rows[-26:-8])     # yükselişten önceki bölgenin tepesi (2-6 saat önce)
     extra = {"price": price, "e20": e20, "atr": a, "level": max(base, e20), "ext": ext,
              "low_recent": min(x[3] for x in rows[-2:]), "breakout": breakout,
+             "prev_close": rows[-2][4], "high_3h": max(x[2] for x in rows[-12:]),
              "extended": extended}
 
     if breakout and extended:
@@ -431,6 +436,37 @@ def check_watch(w, an, now):
                    why=f"kırılım seviyesine ({fmt_price(level)}) geri çekildi ve döndü",
                    levels={"Giriş": price, "Stop": stop,
                            "Hedef 1 (önceki zirve)": t1, "Hedef 2": t2})
+        return "al", sig
+    return "sürüyor", None
+
+
+def check_drop_watch(w, an, now):
+    """Sert düşüş sonrası dipten dönüş: ('al', analiz) / ('iptal', neden) / ('sürüyor', None)."""
+    a, price = an["atr"], an["price"]
+    new_low = min(an["low_recent"], price)
+    if new_low < w["low"]:
+        w["low"], w["ts_low"] = new_low, now
+    w["rsi_min"] = min(w.get("rsi_min", 100), an["rsi"])
+    low, ref = w["low"], w["ref"]
+    if now - w["ts"] > DROP_WATCH_HOURS * 3600:
+        return "iptal", "süre doldu"
+    t1 = low + (ref - low) * 0.5               # düşüşün yarısını geri alma
+    if price >= t1:
+        return "iptal", "dönüş çok hızlı oldu, hedefe zaten yaklaştı"
+    bounce = (price - low) / low * 100
+    held = now - w["ts_low"] >= 10 * 60        # dip en az 10 dakikadır kırılmadı
+    green = price > an["prev_close"]           # son 15 dk mumu yükselişte
+    rsi_ok = w["rsi_min"] + 8 <= an["rsi"] <= 60   # RSI dipten yükselmeye başladı, henüz ısınmadı
+    if bounce >= REBOUND_MIN and price >= low + a and held and green and rsi_ok:
+        stop = low - 0.5 * a
+        risk = price - stop
+        if risk <= 0 or t1 - price < risk:     # kazanç/risk yetersiz
+            return "sürüyor", None
+        sig = dict(an)
+        sig.update(signal="TEPKİ AL", score=4,
+                   why=f"dipten %{bounce:.1f} döndü, dip {int((now - w['ts_low']) // 60)} dk'dır korunuyor",
+                   levels={"Giriş": price, "Stop (dibin altı)": stop,
+                           "Hedef 1 (yarı dönüş)": t1, "Hedef 2 (tam dönüş)": ref})
         return "al", sig
     return "sürüyor", None
 
@@ -645,20 +681,43 @@ def main():
     # ---- Teknik AL taraması
     # Kırılım anında fiyat aşırı uzamışsa AL verilmez; coin izlemeye alınır ve
     # fiyat kırılım seviyesine geri çekilip dönünce AL verilir.
-    buys = []
-    if BUY_SCAN:
-        state.setdefault("buy_alerts", {})
-        watch = state.setdefault("watch", {})
+    buys, rebounds = [], []
+    state.setdefault("buy_alerts", {})
+    state.setdefault("rebound_alerts", {})
+    watch = state.setdefault("watch", {})
+    dwatch = state.setdefault("dwatch", {})
+    if BUY_SCAN or DROP_SCAN:
         cand = [r for r in found
-                if r["coin"] in watch
-                or (r["vol_win"] >= MIN_VOL
-                    and now - state["buy_alerts"].get(r["coin"], 0) >= BUY_COOLDOWN * 60)]
+                if r["coin"] in watch or r["coin"] in dwatch
+                or r["vol_win"] >= MIN_VOL]
         with ThreadPoolExecutor(WORKERS) as pool:
             ans = list(pool.map(analyze_coin, cand))
         pumped = {r["coin"] for r in alerts}
+        dropped = {r["coin"] for r in drops}
         for r, an in zip(cand, ans):
             coin = r["coin"]
             if not an:
+                continue
+            # ---- Düşüş sonrası dipten dönüş izleme
+            if DROP_SCAN:
+                if coin in dwatch:
+                    verdict, info = check_drop_watch(dwatch[coin], an, now)
+                    if verdict == "al":
+                        rebounds.append((r, info))
+                        state["rebound_alerts"][coin] = now
+                        del dwatch[coin]
+                        print(f"  {coin}: dipten dönüş TEPKİ AL")
+                    elif verdict == "iptal":
+                        del dwatch[coin]
+                        print(f"  {coin}: düşüş izlemesi bitti ({info})")
+                elif coin not in dropped:
+                    fall = (an["price"] - an["high_3h"]) / an["high_3h"] * 100
+                    if (fall <= -SLOW_DROP and r["vol_win"] >= MIN_VOL and
+                            now - state["rebound_alerts"].get(coin, 0) >= REBOUND_COOLDOWN * 60):
+                        dwatch[coin] = {"ref": an["high_3h"], "low": min(an["low_recent"], an["price"]),
+                                        "ts": now, "ts_low": now}
+                        print(f"  {coin}: 3 saatte %{fall:.1f} düştü, dönüş için izlemeye alındı")
+            if not BUY_SCAN:
                 continue
             if coin in watch:
                 verdict, info = check_watch(watch[coin], an, now)
@@ -671,6 +730,8 @@ def main():
                     del watch[coin]
                     print(f"  {coin}: izleme bitti ({info})")
                 continue
+            if now - state["buy_alerts"].get(coin, 0) < BUY_COOLDOWN * 60:
+                continue
             if an["breakout"] and an["extended"]:
                 watch[coin] = {"level": an["level"], "peak": an["price"], "ts": now}
                 print(f"  {coin}: kırılım ama aşırı uzamış, izlemeye alındı "
@@ -681,7 +742,7 @@ def main():
                 print(f"  {coin}: teknik AL (4/4)")
 
     global TRY_RATE
-    if buys or alerts or drops or TEST_MODE:
+    if buys or alerts or drops or rebounds or TEST_MODE:
         TRY_RATE = get_try_rate()
 
     ok = True
@@ -706,9 +767,26 @@ def main():
             for r in alerts:
                 state["alerts"].pop(r["coin"], None)
 
+    if rebounds:
+        blocks = ["🟢 Dipten dönüş sinyali"]
+        blocks += ["↩️ Sert düşüş sonrası tepki\n" + alert_text(r, an, head="📈") for r, an in rebounds]
+        blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
+        if not send_telegram("\n\n".join(blocks)):
+            ok = False
+            for r, _ in rebounds:
+                state["rebound_alerts"].pop(r["coin"], None)
+
     if drops:
         drops.sort(key=lambda r: r["pct"])
-        blocks = [alert_text(r, analyze_coin(r, "down"), head="📉") for r in drops]
+        blocks = []
+        for r in drops:
+            an_d = analyze_coin(r, "down")
+            txt = alert_text(r, an_d, head="📉")
+            if not an_d or an_d["signal"] != "TEPKİ AL":
+                dwatch[r["coin"]] = {"ref": r["ref"], "low": min(r["low_win"], r["price"]),
+                                     "ts": now, "ts_low": now}
+                txt += f"\n👀 Dipten dönüş için {DROP_WATCH_HOURS} saat izleniyor"
+            blocks.append(txt)
         blocks.append("ℹ️ Kural bazlı otomatik sinyal, yatırım tavsiyesi değildir.")
         if not send_telegram("\n\n".join(blocks)):
             ok = False
@@ -720,7 +798,7 @@ def main():
             "✅ Coin alarm çalışıyor",
             f"Eşik: %{THRESHOLD:g} / {WINDOW} dk · min hacim {fmt_usd(MIN_VOL)} · "
             f"tekrar bildirim arası {COOLDOWN} dk",
-            f"Düşüş alarmı: {'açık (%' + format(THRESHOLD, 'g') + '+ düşüş, tepki analizi)' if DROP_SCAN else 'kapalı'}",
+            f"Düşüş alarmı: {'açık (%' + format(THRESHOLD, 'g') + '+ düşüş, tepki analizi, ' + str(DROP_WATCH_HOURS) + ' saat dipten dönüş izleme)' if DROP_SCAN else 'kapalı'}",
             f"USDT/TL kuru: {TRY_RATE:.2f}" if TRY_RATE else "USDT/TL kuru: alınamadı",
             f"Teknik AL taraması: {'açık (taze kırılım veya geri çekilme, aynı coin ' + str(BUY_COOLDOWN // 60) + ' saatte bir)' if BUY_SCAN else 'kapalı'}",
             "",
@@ -731,6 +809,12 @@ def main():
                          f"({r['ex']}, 24s {fmt_usd(r['vol24'])}){warn}")
         for coin in missing:
             lines.append(f"{coin}: hiçbir borsada bulunamadı ❌")
+        dw = state.get("dwatch", {})
+        if dw:
+            lines.append("")
+            lines.append("👀 Dipten dönüş beklenen düşüşler:")
+            for coin, x in dw.items():
+                lines.append(f"{coin}: dip {px(x['low'])}, düşüş öncesi {px(x['ref'])}")
         w = state.get("watch", {})
         if w:
             lines.append("")
