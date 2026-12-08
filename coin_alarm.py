@@ -46,7 +46,7 @@ STATE_FILE = "state.json"
 COINS_FILE = "coins.txt"
 LIMIT = WINDOW + 5          # birkaç fazladan 1 dakikalık mum
 REPICK_HOURS = 12           # borsa seçimi bu kadar saatte bir yenilenir
-WORKERS = 8
+WORKERS = 16                # aynı anda yapılan sorgu sayısı
 
 # ---- Sinyal kuralları (istersen buradan değiştir) ----
 AN_INTERVAL = 15       # analiz mum süresi (dk)
@@ -765,16 +765,30 @@ def main():
 
     print(f"{len(items)} coin kontrol ediliyor (eşik %{THRESHOLD:g}, {WINDOW} dk, "
           f"min hacim {fmt_usd(MIN_VOL)})")
+    # Hiçbir borsada bulunamayan coinler REPICK_HOURS saat boyunca tekrar aranmaz
+    miss_cache = state.setdefault("missing", {})
+    # (anlık borsa hatası yüzünden atlanmasın diye en az 3 kez üst üste bulunamamış olmalı)
+    skip = {c for c, v in miss_cache.items()
+            if isinstance(v, list) and v[1] >= 3 and now - v[0] < REPICK_HOURS * 3600}
+    run_items = items if TEST_MODE else [it for it in items if it[0] not in skip]
+    t_start = time.time()
     with ThreadPoolExecutor(WORKERS) as pool:
-        results = list(pool.map(lambda it: safe_check(it, cache), items))
+        results = list(pool.map(lambda it: safe_check(it, cache), run_items))
+    print(f"veri çekme süresi: {time.time() - t_start:.0f} sn "
+          f"({len(run_items)} coin, {len(items) - len(run_items)} bulunamayan atlandı)")
 
     found, missing, alerts, drops = [], [], [], []
+    missing += [c for c, _ in items if c in skip and not TEST_MODE]
     state.setdefault("drop_alerts", {})
     for res in results:
         coin = res["coin"]
         if res["missing"]:
             missing.append(coin)
+            prev = miss_cache.get(coin)
+            n = prev[1] + 1 if isinstance(prev, list) and now - prev[0] < REPICK_HOURS * 3600 else 1
+            miss_cache[coin] = [now if n < 3 or not isinstance(prev, list) or prev[1] < 3 else prev[0], n]
             continue
+        miss_cache.pop(coin, None)
         found.append(res)
         old = cache.get(coin)
         if not (isinstance(old, dict) and old.get("ex") == res["ex"]):
