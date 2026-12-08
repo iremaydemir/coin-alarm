@@ -488,6 +488,21 @@ def missing_detail(name, an):
     return name
 
 
+def plan_near(an, miss):
+    """3/4 coin için (al_koşulu, giriş, stop, hedef1, hedef2)."""
+    a, p = an["atr"], an["price"]
+    if miss == "hacim güçlü":
+        entry = p
+        cond = "hacimle onaylanırsa ~"
+        stop = min(p - STOP_ATR * a, an["e20"] - a)
+    else:                                   # direnç / RSI / trend eksik: kırılımı bekle
+        entry = max(p, an["prior_high"])
+        cond = "üstüne çıkarsa "
+        stop = entry - STOP_ATR * a
+    risk = entry - stop
+    return cond, entry, stop, entry + T1_R * risk, entry + T2_R * risk
+
+
 def build_digest(an_map, watch, dwatch, skip):
     """Yakın olanlar özeti. Boşsa None; değilse metni üreten fonksiyon döndürür."""
     near = []
@@ -510,22 +525,38 @@ def build_digest(an_map, watch, dwatch, skip):
             lines.append("")
             lines.append("3/4 şart sağlanıyor, eksik olan:")
             for coin, r, an, miss in near:
+                cond, entry, stop, t1, t2 = plan_near(an, miss)
                 lines.append(f"• {coin} {px(an['price'])} · {missing_detail(miss, an)}")
+                if cond.startswith("hacim"):
+                    lines.append(f"   Al: {cond}{px(entry)}")
+                else:
+                    lines.append(f"   Al: {px(entry)} {cond.strip()}")
+                lines.append(f"   Stop: {px(stop)} · Sat: {px(t1)} / {px(t2)}")
         if w_items:
             lines.append("")
             lines.append("↩️ Geri çekilme bekleniyor:")
             for coin, w, an in w_items:
+                a = an["atr"]
                 d = (an["price"] - w["level"]) / w["level"] * 100
-                lines.append(f"• {coin} {px(an['price'])} · bölge {px(w['level'])} (%{d:.1f} yukarıda)")
+                top = w["level"] + 0.5 * a
+                lines.append(f"• {coin} {px(an['price'])} · bölgeye %{d:.1f} var")
+                lines.append(f"   Al: {px(w['level'])} – {px(top)} arasına düşüp dönerse")
+                lines.append(f"   Stop: {px(w['level'] - a)} · Sat: {px(w['peak'])} / "
+                             f"{px(w['peak'] + (w['peak'] - w['level']))}")
         if d_items:
             lines.append("")
             lines.append("📉 Dipten dönüş bekleniyor:")
             for coin, w, an in d_items:
-                b = (an["price"] - w["low"]) / w["low"] * 100
-                lines.append(f"• {coin} {px(an['price'])} · dip {px(w['low'])} "
-                             f"(dipten %{b:.1f}, dönüş için %{REBOUND_MIN:g}+ gerekli)")
+                a, low = an["atr"], w["low"]
+                b = (an["price"] - low) / low * 100
+                trig = max(low * (1 + REBOUND_MIN / 100), low + a)
+                lines.append(f"• {coin} {px(an['price'])} · dip {px(low)} (dipten %{b:.1f})")
+                lines.append(f"   Al: {px(trig)} üstüne çıkar ve dip korunursa")
+                lines.append(f"   Stop: {px(low - 0.5 * a)} · Sat: {px(low + (w['ref'] - low) * 0.5)} / "
+                             f"{px(w['ref'])}")
         lines.append("")
-        lines.append("ℹ️ Bilgi amaçlı; sinyal değildir.")
+        lines.append("Sat: 1. hedef / 2. hedef · Stop: bu fiyatın altına düşerse çık")
+        lines.append("ℹ️ Bilgi amaçlı; kesin sinyal değildir.")
         return "\n".join(lines)
     return text
 
