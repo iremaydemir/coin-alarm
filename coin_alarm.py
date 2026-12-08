@@ -35,7 +35,7 @@ MIN_VOL = float(os.environ.get("MIN_VOL_USDT", "10000"))
 BUY_SCAN = os.environ.get("BUY_SCAN", "true").strip().lower() != "false"
 DROP_SCAN = os.environ.get("DROP_SCAN", "true").strip().lower() != "false"
 BUY_COOLDOWN = int(os.environ.get("BUY_COOLDOWN_MIN", "240"))
-DIGEST_MIN = int(os.environ.get("DIGEST_MIN", "15"))   # "yakın olanlar" özeti aralığı (0 = kapalı)
+DIGEST_MIN = int(os.environ.get("DIGEST_MIN", "0"))    # "yakın olanlar" özeti aralığı dk (0 = kapalı)
 DIGEST_MAX = 10                                         # özette en fazla kaç yakın coin
 QUOTE = os.environ.get("QUOTE", "USDT").upper()
 TEST_MODE = os.environ.get("TEST_MODE", "").strip().lower() == "true"
