@@ -57,6 +57,8 @@ RSI_MIN = 55           # AL için RSI alt sınır
 RSI_MAX = 70           # AL için RSI üst sınır (üstü: geri çekilme beklenir)
 RSI_OVERBOUGHT = 90    # bunun üstü aşırı alım -> SAT
 STOP_ATR = 1.5         # stop mesafesi = ATR x bu
+TYP_HOURS = 2          # hedef 1: coinin bu kadar saatte tipik (medyan) yükselişi
+MIN_RR = 0.8           # hedef 1 kazancı en az riskin bu katı olmalı
 T1_R, T2_R = 1.5, 3.0  # hedefler: risk mesafesinin katı
 EXT_MAX = 2.0          # fiyat EMA20'den bu kadar ATR'den fazla uzaksa "aşırı uzamış"
 WATCH_HOURS = 8        # kırılım sonrası geri çekilme bu kadar saat beklenir
@@ -337,6 +339,26 @@ def atr(rows, n=14):
     return a
 
 
+def typical_rise(rows, hours=TYP_HOURS):
+    """Coinin kendi geçmişinde, herhangi bir mumdan sonraki `hours` saat içinde
+    görülen en yüksek fiyata kadar yükselişin medyanı (oran, ör. 0.025 = %2,5)."""
+    h = max(1, hours * 60 // AN_INTERVAL)
+    vals = []
+    for i in range(len(rows) - h - 1):
+        c = rows[i][4]
+        top = max(r[2] for r in rows[i + 1:i + 1 + h])
+        vals.append(max(0.0, (top - c) / c))
+    if not vals:
+        return 0.02
+    vals.sort()
+    return max(vals[len(vals) // 2], 0.005)
+
+
+def cap_t1(entry, structural, typ):
+    """Hedef 1 = yapısal hedef ile coinin tipik hareketinden küçük olanı."""
+    return min(structural, entry * (1 + typ))
+
+
 def analyze(rows, vol_win):
     """Analiz mumlarından sinyal ve seviyeler.
     vol_win: son WINDOW dakikanın (1 dk mumlardan) gerçek hacmi."""
@@ -366,10 +388,11 @@ def analyze(rows, vol_win):
     ]
     score = sum(ok for _, ok in checks)
     base = max(x[2] for x in rows[-26:-8])     # yükselişten önceki bölgenin tepesi (2-6 saat önce)
+    typ = typical_rise(rows[:-1])
     extra = {"price": price, "e20": e20, "atr": a, "level": max(base, e20), "ext": ext,
              "low_recent": min(x[3] for x in rows[-2:]), "breakout": breakout,
              "prev_close": rows[-2][4], "high_3h": max(x[2] for x in rows[-12:]),
-             "prior_high": prior_high, "e50": e50, "checks": checks,
+             "prior_high": prior_high, "e50": e50, "checks": checks, "typ": typ,
              "extended": extended}
 
     if breakout and extended:
@@ -397,8 +420,9 @@ def analyze(rows, vol_win):
         levels = {
             "Giriş": price,
             "Stop": stop,
-            "Hedef 1": price + T1_R * risk,
-            "Hedef 2": price + T2_R * risk,
+            "Hedef 1": cap_t1(price, price + T1_R * risk, typ),
+            "Hedef 2": max(cap_t1(price, price + T2_R * risk, 2 * typ),
+                           cap_t1(price, price + T1_R * risk, typ) * 1.005),
         }
     else:
         signal = "BEKLE"
@@ -407,7 +431,7 @@ def analyze(rows, vol_win):
         levels = {
             "Geri çekilmede alım": e20,
             "Stop": stop,
-            "Hedef": e20 + T2_R * (e20 - stop),
+            "Hedef": cap_t1(e20, e20 + T2_R * (e20 - stop), typ),
         }
     levels = {k_: v for k_, v in levels.items() if v > 0}
     return {
@@ -431,14 +455,15 @@ def check_watch(w, an, now):
     if touched and bounced and an["rsi"] <= PULLBACK_RSI:
         stop = min(an["low_recent"], level) - 0.5 * a
         risk = price - stop
-        t1, t2 = w["peak"], w["peak"] + (w["peak"] - level)
-        if risk <= 0 or t1 - price < risk:          # kazanç/risk yetersiz
+        t1 = cap_t1(price, w["peak"], an["typ"])
+        t2 = w["peak"]
+        if risk <= 0 or t1 - price < MIN_RR * risk:  # kazanç/risk yetersiz
             return "sürüyor", None
         sig = dict(an)
         sig.update(signal="AL", score=4,
                    why=f"kırılım seviyesine ({fmt_price(level)}) geri çekildi ve döndü",
                    levels={"Giriş": price, "Stop": stop,
-                           "Hedef 1 (önceki zirve)": t1, "Hedef 2": t2})
+                           "Hedef 1": t1, "Hedef 2 (önceki zirve)": t2})
         return "al", sig
     return "sürüyor", None
 
@@ -463,13 +488,14 @@ def check_drop_watch(w, an, now):
     if bounce >= REBOUND_MIN and price >= low + a and held and green and rsi_ok:
         stop = low - 0.5 * a
         risk = price - stop
-        if risk <= 0 or t1 - price < risk:     # kazanç/risk yetersiz
+        h1 = cap_t1(price, t1, an["typ"])
+        if risk <= 0 or h1 - price < MIN_RR * risk:  # kazanç/risk yetersiz
             return "sürüyor", None
         sig = dict(an)
         sig.update(signal="TEPKİ AL", score=4,
                    why=f"dipten %{bounce:.1f} döndü, dip {int((now - w['ts_low']) // 60)} dk'dır korunuyor",
                    levels={"Giriş": price, "Stop (dibin altı)": stop,
-                           "Hedef 1 (yarı dönüş)": t1, "Hedef 2 (tam dönüş)": ref})
+                           "Hedef 1": h1, "Hedef 2 (yarı dönüş)": t1})
         return "al", sig
     return "sürüyor", None
 
@@ -500,7 +526,10 @@ def plan_near(an, miss):
         cond = "üstüne çıkarsa "
         stop = entry - STOP_ATR * a
     risk = entry - stop
-    return cond, entry, stop, entry + T1_R * risk, entry + T2_R * risk
+    typ = an["typ"]
+    t1 = cap_t1(entry, entry + T1_R * risk, typ)
+    t2 = max(cap_t1(entry, entry + T2_R * risk, 2 * typ), t1 * 1.005)
+    return cond, entry, stop, t1, t2
 
 
 def build_digest(an_map, watch, dwatch, skip):
@@ -541,8 +570,8 @@ def build_digest(an_map, watch, dwatch, skip):
                 top = w["level"] + 0.5 * a
                 lines.append(f"• {coin} {px(an['price'])} · bölgeye %{d:.1f} var")
                 lines.append(f"   Al: {px(w['level'])} – {px(top)} arasına düşüp dönerse")
-                lines.append(f"   Stop: {px(w['level'] - a)} · Sat: {px(w['peak'])} / "
-                             f"{px(w['peak'] + (w['peak'] - w['level']))}")
+                lines.append(f"   Stop: {px(w['level'] - a)} · Sat: "
+                             f"{px(cap_t1(top, w['peak'], an['typ']))} / {px(w['peak'])}")
         if d_items:
             lines.append("")
             lines.append("📉 Dipten dönüş bekleniyor:")
@@ -552,10 +581,12 @@ def build_digest(an_map, watch, dwatch, skip):
                 trig = max(low * (1 + REBOUND_MIN / 100), low + a)
                 lines.append(f"• {coin} {px(an['price'])} · dip {px(low)} (dipten %{b:.1f})")
                 lines.append(f"   Al: {px(trig)} üstüne çıkar ve dip korunursa")
-                lines.append(f"   Stop: {px(low - 0.5 * a)} · Sat: {px(low + (w['ref'] - low) * 0.5)} / "
-                             f"{px(w['ref'])}")
+                half = low + (w['ref'] - low) * 0.5
+                lines.append(f"   Stop: {px(low - 0.5 * a)} · Sat: "
+                             f"{px(cap_t1(trig, half, an['typ']))} / {px(half)}")
         lines.append("")
-        lines.append("Sat: 1. hedef / 2. hedef · Stop: bu fiyatın altına düşerse çık")
+        lines.append(f"Sat: 1. hedef (coinin {TYP_HOURS} saatlik tipik hareketi) / 2. hedef · "
+                     "Stop: bu fiyatın altına düşerse çık")
         lines.append("ℹ️ Bilgi amaçlı; kesin sinyal değildir.")
         return "\n".join(lines)
     return text
@@ -576,6 +607,7 @@ def analyze_drop(rows, res):
     a = atr(rows)
     if r is None or not a:
         return None
+    typ = typical_rise(rows[:-1])
     bounce = (price - low) / low * 100 if low > 0 else 0
 
     checks = [
@@ -590,13 +622,13 @@ def analyze_drop(rows, res):
     if score >= 3:
         signal, why = "TEPKİ AL", ", ".join(n for n, ok in checks if ok)
         levels = {"Giriş": price, "Stop": stop,
-                  "Hedef 1 (yarı dönüş)": half, "Hedef 2 (tam dönüş)": ref}
+                  "Hedef 1": cap_t1(price, half, typ), "Hedef 2 (yarı dönüş)": half}
     elif score == 2:
         signal = "BEKLE"
         why = "eksik: " + ", ".join(n for n, ok in checks if not ok)
         confirm = max(price, low * (1 + DROP_BOUNCE / 100)) + 0.5 * a
         levels = {"Onay (üstüne çıkarsa al)": confirm, "Stop": stop,
-                  "Hedef": half}
+                  "Hedef": cap_t1(confirm, half, typ)}
     else:
         signal = "UZAK DUR"
         why = "düşüş devam edebilir; eksik: " + ", ".join(n for n, ok in checks if not ok)
@@ -608,7 +640,7 @@ def analyze_drop(rows, res):
         "signal": signal, "why": why, "score": score,
         "vol_ratio": vol_ratio, "rsi": r,
         "trend": "↑" if price > e20 > e50 else ("↓" if price < e20 < e50 else "→"),
-        "levels": levels,
+        "levels": levels, "typ": typ,
     }
 
 
@@ -638,6 +670,8 @@ def alert_text(res, an, head="🚀"):
         lines.append(
             f"Hacim: {an['vol_ratio']:.1f}x · RSI: {an['rsi']:.0f} · Trend: {an['trend']}"
         )
+        if an.get("typ"):
+            lines.append(f"Tipik {TYP_HOURS} saatlik yükselişi: %{an['typ'] * 100:.1f} (hedef 1 buna göre)")
         lines.append(f"{SIGNAL_ICON[an['signal']]} {an['signal']} ({an['score']}/4 · {an['why']})")
         lines += [f"{k}: {px(v)}" for k, v in an["levels"].items()]
     else:
