@@ -35,6 +35,8 @@ MIN_VOL = float(os.environ.get("MIN_VOL_USDT", "10000"))
 BUY_SCAN = os.environ.get("BUY_SCAN", "true").strip().lower() != "false"
 DROP_SCAN = os.environ.get("DROP_SCAN", "true").strip().lower() != "false"
 BUY_COOLDOWN = int(os.environ.get("BUY_COOLDOWN_MIN", "240"))
+DIGEST_MIN = int(os.environ.get("DIGEST_MIN", "15"))   # "yakın olanlar" özeti aralığı (0 = kapalı)
+DIGEST_MAX = 10                                         # özette en fazla kaç yakın coin
 QUOTE = os.environ.get("QUOTE", "USDT").upper()
 TEST_MODE = os.environ.get("TEST_MODE", "").strip().lower() == "true"
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -367,6 +369,7 @@ def analyze(rows, vol_win):
     extra = {"price": price, "e20": e20, "atr": a, "level": max(base, e20), "ext": ext,
              "low_recent": min(x[3] for x in rows[-2:]), "breakout": breakout,
              "prev_close": rows[-2][4], "high_3h": max(x[2] for x in rows[-12:]),
+             "prior_high": prior_high, "e50": e50, "checks": checks,
              "extended": extended}
 
     if breakout and extended:
@@ -469,6 +472,62 @@ def check_drop_watch(w, an, now):
                            "Hedef 1 (yarı dönüş)": t1, "Hedef 2 (tam dönüş)": ref})
         return "al", sig
     return "sürüyor", None
+
+
+def missing_detail(name, an):
+    """Eksik şartın ne kadar eksik olduğunu kısa yazı olarak verir."""
+    p = an["price"]
+    if name == "hacim güçlü":
+        return f"hacim {an['vol_ratio']:.1f}x/{VOL_STRONG:g}x"
+    if name == "trend yukarı":
+        return "trend yukarı değil"
+    if name == "RSI sağlıklı":
+        return f"RSI {an['rsi']:.0f} ({RSI_MIN}-{RSI_MAX} olmalı)"
+    if name == "direnç kırıldı":
+        return f"dirence %{(an['prior_high'] - p) / p * 100:.1f} var ({fmt_price(an['prior_high'])})"
+    return name
+
+
+def build_digest(an_map, watch, dwatch, skip):
+    """Yakın olanlar özeti. Boşsa None; değilse metni üreten fonksiyon döndürür."""
+    near = []
+    for coin, (r, an) in an_map.items():
+        if coin in skip or coin in watch or coin in dwatch:
+            continue
+        if an["score"] == 3 and not an["extended"]:
+            miss = [n for n, ok in an["checks"] if not ok][0]
+            near.append((coin, r, an, miss))
+    near.sort(key=lambda x: -x[2]["vol_ratio"])
+    near = near[:DIGEST_MAX]
+    w_items = [(c, w, an_map[c][1]) for c, w in watch.items() if c in an_map and c not in skip]
+    d_items = [(c, w, an_map[c][1]) for c, w in dwatch.items() if c in an_map and c not in skip]
+    if not (near or w_items or d_items):
+        return None
+
+    def text():
+        lines = ["🔎 Yakın olanlar (son 15 dk)"]
+        if near:
+            lines.append("")
+            lines.append("3/4 şart sağlanıyor, eksik olan:")
+            for coin, r, an, miss in near:
+                lines.append(f"• {coin} {px(an['price'])} · {missing_detail(miss, an)}")
+        if w_items:
+            lines.append("")
+            lines.append("↩️ Geri çekilme bekleniyor:")
+            for coin, w, an in w_items:
+                d = (an["price"] - w["level"]) / w["level"] * 100
+                lines.append(f"• {coin} {px(an['price'])} · bölge {px(w['level'])} (%{d:.1f} yukarıda)")
+        if d_items:
+            lines.append("")
+            lines.append("📉 Dipten dönüş bekleniyor:")
+            for coin, w, an in d_items:
+                b = (an["price"] - w["low"]) / w["low"] * 100
+                lines.append(f"• {coin} {px(an['price'])} · dip {px(w['low'])} "
+                             f"(dipten %{b:.1f}, dönüş için %{REBOUND_MIN:g}+ gerekli)")
+        lines.append("")
+        lines.append("ℹ️ Bilgi amaçlı; sinyal değildir.")
+        return "\n".join(lines)
+    return text
 
 
 def analyze_drop(rows, res):
@@ -682,6 +741,7 @@ def main():
     # Kırılım anında fiyat aşırı uzamışsa AL verilmez; coin izlemeye alınır ve
     # fiyat kırılım seviyesine geri çekilip dönünce AL verilir.
     buys, rebounds = [], []
+    an_map = {}
     state.setdefault("buy_alerts", {})
     state.setdefault("rebound_alerts", {})
     watch = state.setdefault("watch", {})
@@ -698,6 +758,7 @@ def main():
             coin = r["coin"]
             if not an:
                 continue
+            an_map[coin] = (r, an)
             # ---- Düşüş sonrası dipten dönüş izleme
             if DROP_SCAN:
                 if coin in dwatch:
@@ -741,8 +802,14 @@ def main():
                 state["buy_alerts"][coin] = now
                 print(f"  {coin}: teknik AL (4/4)")
 
+    # ---- 15 dakikalık "yakın olanlar" özeti
+    digest = None
+    if DIGEST_MIN and (TEST_MODE or now - state.get("last_digest", 0) >= DIGEST_MIN * 60 - 90):
+        digest = build_digest(an_map, watch, dwatch, {r["coin"] for r, *_ in buys} |
+                              {r["coin"] for r, _ in rebounds})
+
     global TRY_RATE
-    if buys or alerts or drops or rebounds or TEST_MODE:
+    if buys or alerts or drops or rebounds or digest or TEST_MODE:
         TRY_RATE = get_try_rate()
 
     ok = True
@@ -792,6 +859,12 @@ def main():
             ok = False
             for r in drops:
                 state["drop_alerts"].pop(r["coin"], None)
+
+    if digest:
+        if send_telegram(digest()):
+            state["last_digest"] = now
+        else:
+            ok = False
 
     if TEST_MODE:
         lines = [
